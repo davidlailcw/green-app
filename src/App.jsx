@@ -15,6 +15,7 @@ import {
   set, 
   onValue 
 } from 'firebase/database';
+import { resolveAuthDomain } from './authDomain.js';
 import { 
   CheckCircle2, 
   Clock, 
@@ -59,9 +60,12 @@ import {
 } from 'lucide-react';
 
 // --- 您的專屬 Firebase 金鑰設定（已直接連線至 Green-Attendance） ---
+// 在 Vercel 正式網址與 *.vercel.app 預覽網址上，authDomain 必須是正在提供頁面的主機，
+// /__/auth/* 由 vercel.json 反向代理到 Firebase，避免登入輔助頁落在另一個來源。
+// localhost 與其餘本機主機維持 firebaseapp.com，本機開發不需要這層代理。
 const FIREBASE_CONFIG = {
   apiKey: "AIzaSyD0B4kNJ1TD6cEfbTep_5j4KdsEzL8clXs",
-  authDomain: "green-homework-attendance.firebaseapp.com",
+  authDomain: resolveAuthDomain(typeof window === 'undefined' ? '' : window.location.hostname),
   databaseURL: "https://green-homework-attendance-default-rtdb.asia-southeast1.firebasedatabase.app",
   projectId: "green-homework-attendance",
   storageBucket: "green-homework-attendance.firebasestorage.app",
