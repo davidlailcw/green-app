@@ -1,5 +1,14 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { initializeApp, getApps, getApp } from 'firebase/app';
+import {
+  getAuth,
+  GoogleAuthProvider,
+  browserLocalPersistence,
+  onAuthStateChanged,
+  setPersistence,
+  signInWithPopup,
+  signOut
+} from 'firebase/auth';
 import { 
   getDatabase, 
   ref, 
@@ -44,7 +53,9 @@ import {
   ShieldAlert,
   TrendingUp,
   Wifi,
-  WifiOff
+  WifiOff,
+  LogIn,
+  LogOut
 } from 'lucide-react';
 
 // --- 您的專屬 Firebase 金鑰設定（已直接連線至 Green-Attendance） ---
@@ -62,6 +73,26 @@ const FIREBASE_CONFIG = {
 const APP_NAME = "green-attendance-app";
 let firebaseApp = null;
 let rtdb = null;
+let auth = null;
+const googleProvider = new GoogleAuthProvider();
+googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+const formatGoogleSignInError = (error) => {
+  const code = error?.code || '';
+  if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+    return '';
+  }
+  if (code === 'auth/popup-blocked') {
+    return '瀏覽器封鎖了登入視窗，請允許彈出視窗後再試一次。';
+  }
+  if (code === 'auth/unauthorized-domain') {
+    return '此網址尚未加入授權網域，暫時無法使用 Google 登入。';
+  }
+  if (code === 'auth/network-request-failed') {
+    return '網絡連線失敗，請檢查網絡後再試一次。';
+  }
+  return 'Google 登入未完成，請再試一次。';
+};
 
 try {
   const existingApps = getApps();
@@ -71,6 +102,10 @@ try {
   } else {
     firebaseApp = initializeApp(FIREBASE_CONFIG, APP_NAME);
   }
+  auth = getAuth(firebaseApp);
+  setPersistence(auth, browserLocalPersistence).catch((error) => {
+    console.warn('Auth persistence notice:', error);
+  });
   rtdb = getDatabase(firebaseApp);
 } catch (e) {
   console.warn('Firebase RTDB init notice:', e);
@@ -349,6 +384,11 @@ const normalizeStudent = (st, idx) => {
 
 export default function App() {
   const [user, setUser] = useState(null);
+  const [authReady, setAuthReady] = useState(() => !auth);
+  const [signingIn, setSigningIn] = useState(false);
+  const [authError, setAuthError] = useState('');
+  // idle：未登入；loading：已登入、等待第一筆雲端資料；ready：可編輯；error：讀取失敗
+  const [rosterPhase, setRosterPhase] = useState('idle');
   const [students, setStudents] = useState(INITIAL_STUDENTS);
   const [sessions, setSessions] = useState(INITIAL_SESSIONS);
   const [tutors, setTutors] = useState(INITIAL_TUTORS);
@@ -412,6 +452,40 @@ export default function App() {
     setTimeout(() => setToastMessage(''), 3000);
   };
 
+  const handleGoogleSignIn = async () => {
+    if (!auth) {
+      setAuthError('登入服務尚未就緒，請重新整理後再試。');
+      return;
+    }
+    setAuthError('');
+    setSigningIn(true);
+    try {
+      await signInWithPopup(auth, googleProvider);
+    } catch (error) {
+      const message = formatGoogleSignInError(error);
+      if (message) {
+        console.error('Google sign-in error:', error);
+        setAuthError(message);
+      }
+    } finally {
+      setSigningIn(false);
+    }
+  };
+
+  const handleSignOut = async () => {
+    if (!auth) return;
+    setAuthError('');
+    try {
+      await signOut(auth);
+      showToast('已登出');
+    } catch (error) {
+      console.error('Sign-out error:', error);
+      showToast('登出未完成，請再試一次');
+    }
+  };
+
+  const signedInLabel = user?.displayName || user?.email || 'Google 使用者';
+
   // 動態統計所有學生中「至少有一人選修」的科目清單（0人選修的自動消失）
   const activeSubjectsInUse = useMemo(() => {
     const setOfSubjs = new Set();
@@ -423,47 +497,32 @@ export default function App() {
     return Array.from(setOfSubjs);
   }, [students]);
 
-  // 1. 即時連線監聽 Firebase Realtime Database（多手機即時雙向同步）
+  // 登入狀態（重新整理後由 browserLocalPersistence 還原）
   useEffect(() => {
-    if (!rtdb) {
-      setSaveStatus('offline');
-      return;
-    }
-
-    const attendanceDbRef = ref(rtdb, 'green_attendance_data');
-    const unsubscribe = onValue(
-      attendanceDbRef,
-      (snapshot) => {
-        setIsCloudLive(true);
-        if (snapshot.exists()) {
-          const val = snapshot.val();
-          if (Array.isArray(val.students)) {
-            const initialMap = Object.fromEntries(INITIAL_STUDENTS.map((s) => [s.id, s]));
-            const normalized = val.students.map((st, idx) => {
-              const fallback = initialMap[st.id] || {};
-              return normalizeStudent({ ...fallback, ...st }, idx);
-            });
-            setStudents(normalized);
-          }
-          if (Array.isArray(val.sessions)) setSessions(val.sessions);
-          if (Array.isArray(val.tutors)) setTutors(val.tutors);
-          if (val.updatedAt) {
-            const d = new Date(val.updatedAt);
-            setLastSavedTime(`${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`);
-          }
-          setSaveStatus('saved');
-        } else {
-          // 資料庫尚無資料時，進行首次初始化寫入
-          saveToCloud(INITIAL_STUDENTS, INITIAL_SESSIONS, INITIAL_TUTORS, null, true);
-        }
-      },
-      (error) => {
-        console.error('Realtime Database listen error:', error);
+    if (!auth) return undefined;
+    const unsubscribe = onAuthStateChanged(auth, (nextUser) => {
+      setUser(nextUser);
+      setAuthReady(true);
+      if (!nextUser) {
         setIsCloudLive(false);
+        setRosterPhase('idle');
         setSaveStatus('offline');
+        setShowInfo(false);
+        setProfileModal({ open: false, mode: 'view', data: null, customSubject: '' });
+        setRemarksModal({
+          open: false,
+          studentId: null,
+          newText: '',
+          newDate: '',
+          editingHistoryId: null,
+          editingText: '',
+          editingDate: ''
+        });
+        setSessionModal({ open: false, session: null, newLabel: '' });
+        setTutorModal({ open: false, studentId: null, newTutorName: '' });
+        setConfirmModal({ open: false, title: '', message: '', onConfirm: null });
       }
-    );
-
+    });
     return () => unsubscribe();
   }, []);
 
@@ -475,6 +534,13 @@ export default function App() {
     overrideUser = null,
     silent = false
   ) => {
+    // 未登入不可把名冊寫入雲端，也不覆寫本機備援
+    if (!auth?.currentUser) {
+      setSaveStatus('offline');
+      setIsCloudLive(false);
+      return;
+    }
+
     setStudents(nextStudents);
     setSessions(nextSessions);
     setTutors(nextTutors);
@@ -520,10 +586,67 @@ export default function App() {
     }
   };
 
+  // 1. 已登入才監聽 Firebase Realtime Database（未登入不讀取雲端名冊）
+  useEffect(() => {
+    const userId = user?.uid;
+    if (!authReady || !userId || !rtdb) return undefined;
+
+    let cancelled = false;
+    const attendanceDbRef = ref(rtdb, 'green_attendance_data');
+    const unsubscribe = onValue(
+      attendanceDbRef,
+      async (snapshot) => {
+        if (cancelled) return;
+        setIsCloudLive(true);
+        if (snapshot.exists()) {
+          const val = snapshot.val();
+          if (Array.isArray(val.students)) {
+            const initialMap = Object.fromEntries(INITIAL_STUDENTS.map((s) => [s.id, s]));
+            const normalized = val.students.map((st, idx) => {
+              const fallback = initialMap[st.id] || {};
+              return normalizeStudent({ ...fallback, ...st }, idx);
+            });
+            setStudents(normalized);
+          }
+          if (Array.isArray(val.sessions)) setSessions(val.sessions);
+          if (Array.isArray(val.tutors)) setTutors(val.tutors);
+          if (val.updatedAt) {
+            const d = new Date(val.updatedAt);
+            setLastSavedTime(`${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`);
+          }
+          setSaveStatus('saved');
+        } else {
+          // 資料庫尚無資料時，進行首次初始化寫入
+          await saveToCloud(INITIAL_STUDENTS, INITIAL_SESSIONS, INITIAL_TUTORS, null, true);
+        }
+        if (!cancelled) setRosterPhase('ready');
+      },
+      (error) => {
+        console.error('Realtime Database listen error:', error);
+        setIsCloudLive(false);
+        setSaveStatus('offline');
+        setRosterPhase((phase) => (phase === 'ready' ? 'ready' : 'error'));
+      }
+    );
+
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+    // saveToCloud 只在雲端節點為空時用來做首次寫入，參數已全部傳入；放進依賴會在每次渲染重新訂閱。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authReady, user]);
+
   // 手動點擊「立即保存」按鈕
   const handleManualSave = async () => {
+    if (!auth?.currentUser) {
+      showToast('請先使用 Google 登入');
+      return;
+    }
     await saveToCloud(students, sessions, tutors);
-    showToast('✓ 點名、導師溫習紀錄及學生資料庫已全部保存！');
+    if (auth?.currentUser) {
+      showToast('✓ 點名、導師溫習紀錄及學生資料庫已全部保存！');
+    }
   };
 
   // 當前選中的課堂
@@ -1511,10 +1634,20 @@ export default function App() {
               </span>
             </div>
 
-            {/* 雲端即時連線狀態標籤 */}
+            {/* 雲端即時連線狀態標籤（未登入不提供同步，避免寫入雲端） */}
             <div className="flex items-center gap-1.5">
               <div className="flex items-center gap-1 bg-black/25 px-2.5 py-1 rounded-full text-xs text-emerald-100">
-                {saveStatus === 'saving' ? (
+                {!authReady ? (
+                  <>
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin text-emerald-200" />
+                    <span>確認登入狀態...</span>
+                  </>
+                ) : !user ? (
+                  <>
+                    <LogIn className="w-3.5 h-3.5 text-amber-200" />
+                    <span>尚未登入</span>
+                  </>
+                ) : saveStatus === 'saving' ? (
                   <>
                     <RefreshCw className="w-3.5 h-3.5 animate-spin text-amber-300" />
                     <span>即時同步中...</span>
@@ -1531,15 +1664,48 @@ export default function App() {
                   </>
                 )}
               </div>
-              <button
-                onClick={handleManualSave}
-                className="bg-emerald-500 hover:bg-emerald-400 active:scale-95 text-emerald-950 font-bold text-xs px-2.5 py-1 rounded-full transition flex items-center gap-1 shadow-sm"
-                title="強制同步"
-              >
-                <Check className="w-3.5 h-3.5 stroke-[2.5]" />
-                <span>同步</span>
-              </button>
+              {user && rosterPhase === 'ready' && (
+                <button
+                  type="button"
+                  onClick={handleManualSave}
+                  className="bg-emerald-500 hover:bg-emerald-400 active:scale-95 text-emerald-950 font-bold text-xs px-2.5 py-1 rounded-full transition flex items-center gap-1 shadow-sm"
+                  title="強制同步"
+                >
+                  <Check className="w-3.5 h-3.5 stroke-[2.5]" />
+                  <span>同步</span>
+                </button>
+              )}
             </div>
+          </div>
+
+          <div className="mt-2.5 flex items-center justify-between gap-2">
+            {authReady && user ? (
+              <>
+                <p className="text-xs text-emerald-50 min-w-0 truncate">
+                  已登入：<span className="font-semibold">{signedInLabel}</span>
+                </p>
+                <button
+                  type="button"
+                  onClick={handleSignOut}
+                  className="shrink-0 bg-white/10 hover:bg-white/20 active:scale-95 text-emerald-50 text-xs font-semibold px-2.5 py-1 rounded-full transition flex items-center gap-1"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span>登出</span>
+                </button>
+              </>
+            ) : authReady ? (
+              <button
+                type="button"
+                onClick={handleGoogleSignIn}
+                disabled={signingIn || !auth}
+                className="bg-white text-[#1B4332] hover:bg-emerald-50 disabled:opacity-60 font-bold text-xs px-3 py-1.5 rounded-full transition flex items-center gap-1.5 active:scale-95"
+              >
+                <LogIn className="w-3.5 h-3.5" />
+                <span>{signingIn ? '正在開啟 Google 登入...' : '使用 Google 登入'}</span>
+              </button>
+            ) : (
+              <span className="text-xs text-emerald-100/80">正在確認登入狀態...</span>
+            )}
           </div>
 
           {/* 第二列：主標題與展開活動資訊按鈕 */}
@@ -1575,10 +1741,12 @@ export default function App() {
                 <span className="text-emerald-200">常規時間：</span>
                 <span>逢每月第一及三個星期六 3:00pm - 5:00pm</span>
               </div>
-              <div className="flex justify-between">
-                <span className="text-emerald-200">目前報名人數：</span>
-                <span className="font-semibold text-emerald-300">{students.length} 人（支援最多 15 人以上）</span>
-              </div>
+              {user && rosterPhase === 'ready' && (
+                <div className="flex justify-between">
+                  <span className="text-emerald-200">目前報名人數：</span>
+                  <span className="font-semibold text-emerald-300">{students.length} 人（支援最多 15 人以上）</span>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -1586,6 +1754,52 @@ export default function App() {
 
       {/* 主要內容區 */}
       <main className="max-w-2xl mx-auto px-3 sm:px-4 pt-4">
+        {!authReady ? (
+          <section className="bg-white rounded-2xl p-6 shadow-sm border border-stone-200/80 text-center">
+            <RefreshCw className="w-6 h-6 mx-auto text-[#2D6A4F] animate-spin" />
+            <p className="mt-3 text-sm font-medium text-stone-700">正在確認登入狀態...</p>
+          </section>
+        ) : !user ? (
+          <section className="bg-white rounded-2xl p-6 shadow-sm border border-stone-200/80 text-center space-y-4">
+            <div className="mx-auto w-12 h-12 rounded-full bg-emerald-50 text-[#1B4332] flex items-center justify-center">
+              <LogIn className="w-6 h-6" />
+            </div>
+            <div className="space-y-1.5">
+              <h2 className="text-lg font-bold text-stone-900">請先登入</h2>
+              <p className="text-sm text-stone-600 leading-relaxed">
+                導師請使用現有的 Google 帳戶登入，才能查看或編輯點名名冊。未登入時不會讀取或寫入雲端資料。
+              </p>
+            </div>
+            {authError && (
+              <p className="text-sm text-rose-700 bg-rose-50 border border-rose-200 rounded-xl px-3 py-2 text-left">
+                {authError}
+              </p>
+            )}
+            <button
+              type="button"
+              onClick={handleGoogleSignIn}
+              disabled={signingIn || !auth}
+              className="w-full bg-[#1B4332] hover:bg-[#2D6A4F] disabled:opacity-60 text-white font-bold text-sm px-4 py-3 rounded-xl transition active:scale-[0.99] inline-flex items-center justify-center gap-2"
+            >
+              <LogIn className="w-4 h-4" />
+              <span>{signingIn ? '正在開啟 Google 登入...' : '使用 Google 登入'}</span>
+            </button>
+          </section>
+        ) : rosterPhase === 'error' || !rtdb ? (
+          <section className="bg-white rounded-2xl p-6 shadow-sm border border-stone-200/80 text-center space-y-2">
+            <WifiOff className="w-6 h-6 mx-auto text-amber-600" />
+            <h2 className="text-lg font-bold text-stone-900">無法讀取雲端名冊</h2>
+            <p className="text-sm text-stone-600 leading-relaxed">
+              已登入為 {signedInLabel}，但暫時讀不到點名資料。請檢查網絡後重新整理。成功讀取之前不會寫入雲端。
+            </p>
+          </section>
+        ) : rosterPhase !== 'ready' ? (
+          <section className="bg-white rounded-2xl p-6 shadow-sm border border-stone-200/80 text-center">
+            <RefreshCw className="w-6 h-6 mx-auto text-[#2D6A4F] animate-spin" />
+            <p className="mt-3 text-sm font-medium text-stone-700">正在載入點名資料...</p>
+          </section>
+        ) : (
+        <>
         {/* ==================== 模式一：單日快速點名 ==================== */}
         {activeTab === 'daily' && (
           <div className="space-y-4">
@@ -2614,8 +2828,12 @@ export default function App() {
             </section>
           </div>
         )}
+        </>
+        )}
       </main>
 
+      {user && rosterPhase === 'ready' && (
+      <>
       {/* 底部固定手機導航列 */}
       <nav className="fixed bottom-0 left-0 right-0 bg-white/95 backdrop-blur-md border-t border-stone-200 shadow-lg z-40">
         <div className="max-w-2xl mx-auto px-3 py-2 grid grid-cols-3 gap-2">
@@ -3419,6 +3637,8 @@ export default function App() {
             </div>
           </div>
         </div>
+      )}
+      </>
       )}
     </div>
   );
